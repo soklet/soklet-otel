@@ -52,7 +52,7 @@
 		<project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
 		<project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
 		<project.build.outputTimestamp>2026-09-01T00:00:00Z</project.build.outputTimestamp>
-		<!-- Release builds override this with the unpacked exact-candidate core Javadoc JAR. -->
+		<!-- CI uses published Javadoc for the same Soklet dependency version. -->
 		<soklet.javadoc.location>https://javadoc.soklet.com/</soklet.javadoc.location>
 		<soklet.version>4.0.0</soklet.version>
 		<opentelemetry.version>1.67.0</opentelemetry.version>
