@@ -122,6 +122,30 @@ public class OpenTelemetryMetricsCollectorTests {
 	}
 
 	@Test
+	public void finiteResponseSizeUsesEncodedPayloadOnlyForSemanticConventions() {
+		for (var strategy : OpenTelemetryMetricsCollector.MetricNamingStrategy.values()) {
+			TestHarness harness = TestHarness.create();
+			try (var sdk = harness.openTelemetrySdk()) {
+				var collector = OpenTelemetryMetricsCollector.withMeter(sdk.getMeter("finite-encoding"))
+						.metricNamingStrategy(strategy).build();
+				Request request = Request.fromPath(HttpMethod.GET, "/compressed");
+				MarshaledResponse response = MarshaledResponse.withStatusCode(200).body(new byte[4096]).build();
+				collector.didStartRequestHandling(ServerType.HTTP, request, null);
+				collector.didFinishFiniteHttpRequestHandling(request, null, response, Duration.ofMillis(1), List.of(), 38L);
+				boolean semconv = strategy == OpenTelemetryMetricsCollector.MetricNamingStrategy.SEMCONV;
+				String name = semconv ? "http.server.response.body.size" : "soklet.server.response.body.size";
+				Assertions.assertEquals(semconv ? 38D : 4096D, histogramSum(harness.metricReader().collectAllMetrics(), name, a -> true));
+				Request head = Request.fromPath(HttpMethod.HEAD, "/timeout");
+				MarshaledResponse timeout = MarshaledResponse.withStatusCode(503).body(new byte[29]).build();
+				collector.didStartRequestHandling(ServerType.HTTP, head, null);
+				collector.didFinishRequestHandling(ServerType.HTTP, head, null, timeout, Duration.ofMillis(1), List.of());
+				Assertions.assertEquals(semconv ? 0D : 29D, histogramSum(harness.metricReader().collectAllMetrics(), name,
+						attributes -> "HEAD".equals(attributes.get(HTTP_METHOD_ATTRIBUTE_KEY))));
+			}
+		}
+	}
+
+	@Test
 	public void oversizedHttpDurationStillRecordsCompletionMetrics() {
 		for (var strategy : OpenTelemetryMetricsCollector.MetricNamingStrategy.values()) {
 			TestHarness harness = TestHarness.create();

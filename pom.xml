@@ -6,7 +6,7 @@
 
 	<groupId>com.soklet</groupId>
 	<artifactId>soklet-otel</artifactId>
-	<version>2.0.0</version>
+	<version>2.1.0</version>
 	<packaging>jar</packaging>
 	<name>Soklet OpenTelemetry Integration</name>
 	<description>OpenTelemetry metrics and tracing integration for Soklet.</description>

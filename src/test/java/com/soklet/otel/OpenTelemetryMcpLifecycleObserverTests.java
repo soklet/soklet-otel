@@ -17,6 +17,7 @@
 package com.soklet.otel;
 
 import com.soklet.HttpMethod;
+import com.soklet.MarshaledResponse;
 import com.soklet.McpAdmissionIdentity;
 import com.soklet.McpEndpoint;
 import com.soklet.McpImplementation;
@@ -29,6 +30,7 @@ import com.soklet.McpRequestId;
 import com.soklet.McpRequestOutcome;
 import com.soklet.Request;
 import com.soklet.ResourceMethod;
+import com.soklet.ServerType;
 import com.soklet.SseConnection;
 import com.soklet.StreamingResponseHandle;
 import com.soklet.TraceContext;
@@ -143,6 +145,82 @@ public class OpenTelemetryMcpLifecycleObserverTests {
 
 	private static long epochNanos(Instant instant) {
 		return instant.getEpochSecond() * 1_000_000_000L + instant.getNano();
+	}
+
+	@Test
+	void applicationCanParentChildSpansToTheAdmittedMcpRequest() {
+		TestHarness harness = TestHarness.create();
+		try (OpenTelemetrySdk sdk = harness.openTelemetrySdk();
+			 OpenTelemetryLifecycleObserver observer = observer(harness)) {
+			McpRequestContext context = context(RECOGNIZED_METHOD, physicalRequest("scoped", HTTP_TRACEPARENT), Optional.empty()).context();
+			Span previous = Span.current();
+			observer.didStartMcpRequestHandling(context);
+			try (Scope ignored = observer.openMcpRequestScope(context)) {
+				sdk.getTracer("application").spanBuilder("tool work").startSpan().end();
+			}
+			Assertions.assertSame(previous, Span.current());
+			observer.didFinishMcpRequestHandling(context, McpRequestOutcome.COMPLETE, null, Duration.ofMillis(5), List.of());
+			try (Scope ignored = observer.openMcpRequestScope(context)) {
+				Assertions.assertSame(previous, Span.current());
+			}
+			List<SpanData> spans = harness.spanExporter().getFinishedSpanItems();
+			Assertions.assertEquals(2, spans.size());
+			Assertions.assertEquals("tool work", spans.get(0).getName());
+			Assertions.assertEquals(spans.get(1).getSpanId(), spans.get(0).getParentSpanId());
+			Assertions.assertEquals(spans.get(1).getTraceId(), spans.get(0).getTraceId());
+			Assertions.assertFalse(spans.get(1).getParentSpanContext().isValid());
+		}
+	}
+
+	@Test
+	void scopeFailuresLeaveHttpAndMcpApplicationResultsIntact() {
+		for (boolean failOnOpen : List.of(false, true)) {
+			AtomicInteger opens = new AtomicInteger();
+			AtomicInteger closes = new AtomicInteger();
+			Span span = (Span) Proxy.newProxyInstance(Span.class.getClassLoader(), new Class<?>[]{Span.class},
+					(proxy, method, args) -> {
+						if (!"makeCurrent".equals(method.getName())) return defaultProxyValue(proxy, method);
+						opens.incrementAndGet();
+						if (failOnOpen) throw new IllegalStateException("Could not open tracing scope");
+						return (Scope) () -> {
+							closes.incrementAndGet();
+							throw new IllegalStateException("Could not close tracing scope");
+						};
+					});
+			try (var observer = OpenTelemetryLifecycleObserver.fromTracer(tracerForSpan(span))) {
+				Request request = physicalRequest("scope-failure", null);
+				observer.didStartRequestHandling(ServerType.HTTP, request, null);
+				var interceptor = observer.requestInterceptor();
+				AtomicInteger calls = new AtomicInteger();
+				MarshaledResponse response = MarshaledResponse.fromStatusCode(201);
+				interceptor.interceptRequest(ServerType.HTTP, request, null, effective -> {
+					calls.incrementAndGet();
+					return response;
+				}, actual -> Assertions.assertSame(response, actual));
+				IllegalStateException appFailure = new IllegalStateException("Application failure");
+				Assertions.assertSame(appFailure, Assertions.assertThrows(IllegalStateException.class,
+						() -> interceptor.interceptRequest(ServerType.HTTP, request, null, effective -> {
+							calls.incrementAndGet();
+							throw appFailure;
+						}, unused -> Assertions.fail("Response from failed handler"))));
+
+				McpRequestContext context = context(RECOGNIZED_METHOD, request, Optional.empty()).context();
+				observer.didStartMcpRequestHandling(context);
+				try (Scope ignored = observer.openMcpRequestScope(context)) {
+					calls.incrementAndGet();
+				}
+				Assertions.assertSame(appFailure, Assertions.assertThrows(IllegalStateException.class, () -> {
+					try (Scope ignored = observer.openMcpRequestScope(context)) {
+						calls.incrementAndGet();
+						throw appFailure;
+					}
+				}));
+				Assertions.assertEquals(4, calls.get());
+				Assertions.assertEquals(4, opens.get());
+				Assertions.assertEquals(failOnOpen ? 0 : 4, closes.get());
+				Assertions.assertEquals(0, appFailure.getSuppressed().length);
+			}
+		}
 	}
 
 	@Test
@@ -862,6 +940,10 @@ public class OpenTelemetryMcpLifecycleObserverTests {
 					}
 					return defaultProxyValue(proxy, method);
 				});
+		return tracerForSpan(span);
+	}
+
+	private static Tracer tracerForSpan(Span span) {
 		SpanBuilder[] builderReference = new SpanBuilder[1];
 		builderReference[0] = (SpanBuilder) Proxy.newProxyInstance(
 				SpanBuilder.class.getClassLoader(), new Class<?>[]{SpanBuilder.class},

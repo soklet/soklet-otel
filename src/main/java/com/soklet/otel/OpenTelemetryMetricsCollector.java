@@ -17,6 +17,7 @@
 package com.soklet.otel;
 
 import com.soklet.ConnectionRejectionReason;
+import com.soklet.HttpMethod;
 import com.soklet.MarshaledResponse;
 import com.soklet.McpMetricsEvent;
 import com.soklet.MetricsCollector;
@@ -70,8 +71,10 @@ import static java.util.Objects.requireNonNull;
  * transferred, while the {@link MetricNamingStrategy#SOKLET} strategy records the handler-visible body size.
  * If an oversized request is rejected before its complete encoded payload size is known, the
  * semantic-convention body-size sample is omitted instead of recording an inaccurate zero.
- * Finite response-body size is based on the finalized {@link MarshaledResponse}; if the HTTP transport applies
- * dynamic gzip afterward, that metric remains the pre-compression size.
+ * For finite HTTP responses, the semantic-convention strategy uses the encoded payload length supplied by
+ * Soklet 4.1 at transport handoff, including dynamic compression. Without encoded-length feedback,
+ * it records zero for HEAD and the finalized {@link MarshaledResponse} length for other methods.
+ * The {@link MetricNamingStrategy#SOKLET} strategy uses the finalized marshaled length for all methods.
  * For admitted streaming HTTP responses, active requests remain counted through transport termination.
  * The existing duration/body-size instruments use the supplied monotonic full request lifetime and observed
  * payload bytes; response-write duration still describes handoff. The separate
@@ -858,6 +861,29 @@ public final class OpenTelemetryMetricsCollector implements MetricsCollector {
 																			 @NonNull MarshaledResponse marshaledResponse,
 																			 @NonNull Duration duration,
 																			 @NonNull List<@NonNull Throwable> throwables) {
+		// HEAD payload size is known even when a transport only supplies the legacy callback.
+		Long encodedSize = request.getHttpMethod() == HttpMethod.HEAD ? 0L : null;
+		finishRequestHandling(serverType, request, resourceMethod, marshaledResponse, duration, throwables, encodedSize);
+	}
+
+	/**
+	 * Receives the finite payload length from Soklet 4.1 and newer transports.
+	 * The six-argument request completion method remains available to Soklet 4.0.
+	 *
+	 * @since 2.1.0
+	 */
+	public void didFinishFiniteHttpRequestHandling(@NonNull Request request, @Nullable ResourceMethod resourceMethod,
+			@NonNull MarshaledResponse marshaledResponse, @NonNull Duration duration,
+			@NonNull List<@NonNull Throwable> throwables, @NonNull Long encodedResponseBodySizeInBytes) {
+		requireNonNull(encodedResponseBodySizeInBytes);
+		if (encodedResponseBodySizeInBytes < 0)
+			throw new IllegalArgumentException("Encoded response body size must be nonnegative.");
+		finishRequestHandling(ServerType.HTTP, request, resourceMethod, marshaledResponse, duration, throwables, encodedResponseBodySizeInBytes);
+	}
+
+	private void finishRequestHandling(@NonNull ServerType serverType, @NonNull Request request,
+			@Nullable ResourceMethod resourceMethod, @NonNull MarshaledResponse marshaledResponse,
+			@NonNull Duration duration, @NonNull List<@NonNull Throwable> throwables, @Nullable Long encodedResponseBodySizeInBytes) {
 		requireNonNull(serverType);
 		requireNonNull(request);
 		requireNonNull(marshaledResponse);
@@ -898,7 +924,11 @@ public final class OpenTelemetryMetricsCollector implements MetricsCollector {
 				|| !request.isContentTooLarge()
 				|| requestBodySizeInBytes > 0)
 			this.requestBodySizeHistogram.record(requestBodySizeInBytes, attributes);
-		if (!streaming) this.responseBodySizeHistogram.record(marshaledResponse.getBodyLength(), attributes);
+		if (!streaming) {
+			long size = this.metricNamingStrategy == MetricNamingStrategy.SEMCONV && encodedResponseBodySizeInBytes != null
+					? encodedResponseBodySizeInBytes : marshaledResponse.getBodyLength();
+			this.responseBodySizeHistogram.record(size, attributes);
+		}
 
 		if (!throwables.isEmpty())
 			this.requestThrowableCounter.add(throwables.size(), attributes);

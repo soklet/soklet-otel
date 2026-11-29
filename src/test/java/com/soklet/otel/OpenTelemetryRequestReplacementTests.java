@@ -36,6 +36,7 @@ import com.soklet.StreamingResponseBody;
 import com.soklet.StreamingResponseHandle;
 import com.soklet.annotation.POST;
 import io.opentelemetry.api.common.AttributeKey;
+import io.opentelemetry.api.trace.Span;
 import io.opentelemetry.sdk.OpenTelemetrySdk;
 import io.opentelemetry.sdk.testing.exporter.InMemorySpanExporter;
 import io.opentelemetry.sdk.trace.SdkTracerProvider;
@@ -69,6 +70,70 @@ import java.util.function.Function;
 @Timeout(30)
 public class OpenTelemetryRequestReplacementTests {
 	private static final String TRACEPARENT = "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+
+	@Test
+	void scopedHandlerSeesTheServerSpanAcrossBothRequestReplacements() {
+		InMemorySpanExporter exporter = InMemorySpanExporter.create();
+		try (OpenTelemetrySdk sdk = sdk(exporter);
+			 OpenTelemetryLifecycleObserver observer = OpenTelemetryLifecycleObserver.fromOpenTelemetry(sdk)) {
+			var delegate = replacingInterceptor(true, "/scoped", null, null);
+			SokletSimulator.run(SimulatorConfig.builder().httpServer()
+					.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(Resource.class)))
+					.requestInterceptor(observer.requestInterceptor(delegate)).lifecycleObservers(List.of(observer)).build(), simulator -> {
+				var response = simulator.performHttpRequest(original()).getMarshaledResponse();
+				Assertions.assertEquals(200, response.getStatusCode());
+				var finished = exporter.getFinishedSpanItems();
+				Assertions.assertEquals(1, finished.size());
+				var span = finished.get(0);
+				Assertions.assertEquals("b7ad6b7169203331", span.getParentSpanId());
+				byte[] body = ((MarshaledResponseBody.Bytes) response.getBody().orElseThrow()).getBytes();
+				Assertions.assertEquals(span.getSpanId(), new String(body, StandardCharsets.UTF_8));
+			});
+		}
+	}
+
+	@Test
+	void scopedSseHandshakeRecordsApplicationWork() {
+		InMemorySpanExporter exporter = InMemorySpanExporter.create();
+		try (OpenTelemetrySdk sdk = sdk(exporter);
+			 OpenTelemetryLifecycleObserver observer = OpenTelemetryLifecycleObserver.fromOpenTelemetry(sdk)) {
+			SokletSimulator.run(SimulatorConfig.builder().sseServer()
+					.resourceMethodResolver(ResourceMethodResolver.fromClasses(Set.of(Events.class)))
+					.requestInterceptor(observer.requestInterceptor()).lifecycleObservers(List.of(observer)).build(), simulator ->
+					Assertions.assertInstanceOf(com.soklet.SseRequestResult.HandshakeAccepted.class,
+							simulator.performSseRequest(Request.fromPath(HttpMethod.GET, "/events"))));
+			Assertions.assertEquals(1, exporter.getFinishedSpanItems().stream()
+					.flatMap(span -> span.getEvents().stream()).filter(event -> event.getName().equals("application handshake")).count());
+		}
+	}
+
+	@Test
+	void failureRestoresThePreviousContextAndMissingSpansPreserveIt() {
+		InMemorySpanExporter exporter = InMemorySpanExporter.create();
+		try (OpenTelemetrySdk sdk = sdk(exporter);
+			 OpenTelemetryLifecycleObserver observer = OpenTelemetryLifecycleObserver.fromOpenTelemetry(sdk)) {
+			Span ambient = sdk.getTracer("app").spanBuilder("ambient").startSpan();
+			try (var ignored = ambient.makeCurrent()) {
+				Request request = original();
+				observer.didStartRequestHandling(ServerType.HTTP, request, null);
+				RequestInterceptor interceptor = observer.requestInterceptor();
+				Assertions.assertThrows(IllegalStateException.class, () -> interceptor.wrapRequest(ServerType.HTTP, request,
+						wrapped -> interceptor.interceptRequest(ServerType.HTTP, wrapped, null, effective -> {
+							Assertions.assertNotEquals(ambient.getSpanContext(), Span.current().getSpanContext());
+							throw new IllegalStateException("failed");
+						}, unused -> {})));
+				Assertions.assertSame(ambient, Span.current());
+				Request other = Request.fromPath(HttpMethod.GET, "/other");
+				interceptor.wrapRequest(ServerType.HTTP, other, wrapped -> interceptor.interceptRequest(ServerType.HTTP,
+						wrapped, null, effective -> {
+							Assertions.assertSame(ambient, Span.current());
+							return MarshaledResponse.fromStatusCode(200);
+						}, unused -> {}));
+			} finally {
+				ambient.end();
+			}
+		}
+	}
 
 	@Test
 	public void copiesAndChangedIdsPreserveOriginalLifecycleIdentityAndEffectiveRouting() {
@@ -291,6 +356,9 @@ public class OpenTelemetryRequestReplacementTests {
 	}
 
 	public static class Resource {
+		@POST("/scoped")
+		public String scoped() { return Span.current().getSpanContext().getSpanId(); }
+
 		@POST("/rewritten")
 		public MarshaledResponse rewritten(Request request) {
 			return MarshaledResponse.withStatusCode(200)
@@ -300,6 +368,14 @@ public class OpenTelemetryRequestReplacementTests {
 		public MarshaledResponse stream(Request request) {
 			return MarshaledResponse.withStatusCode(200).streamingResponseBody(StreamingResponseBody.fromWriter(responseStream ->
 					responseStream.write(String.valueOf(request.getId()).getBytes(StandardCharsets.UTF_8)))).build();
+		}
+	}
+
+	public static class Events {
+		@com.soklet.annotation.SseEventSource("/events")
+		public com.soklet.SseHandshakeResult events() {
+			Span.current().addEvent("application handshake");
+			return com.soklet.SseHandshakeResult.accept();
 		}
 	}
 }

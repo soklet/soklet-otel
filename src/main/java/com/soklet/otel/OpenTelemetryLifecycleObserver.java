@@ -22,6 +22,7 @@ import com.soklet.McpJsonRpcError;
 import com.soklet.McpRequestContext;
 import com.soklet.McpRequestOutcome;
 import com.soklet.Request;
+import com.soklet.RequestInterceptor;
 import com.soklet.ResourceMethod;
 import com.soklet.ServerType;
 import com.soklet.SseComment;
@@ -48,6 +49,7 @@ import io.opentelemetry.api.trace.TraceStateBuilder;
 import io.opentelemetry.api.trace.Tracer;
 import io.opentelemetry.api.trace.TracerBuilder;
 import io.opentelemetry.context.Context;
+import io.opentelemetry.context.Scope;
 import org.jspecify.annotations.NonNull;
 import org.jspecify.annotations.Nullable;
 
@@ -66,6 +68,8 @@ import java.util.Map;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.function.Consumer;
+import java.util.function.Function;
 
 import static java.util.Objects.requireNonNull;
 
@@ -75,11 +79,9 @@ import static java.util.Objects.requireNonNull;
  * This type complements {@link OpenTelemetryMetricsCollector}: metrics remain low-cardinality aggregate telemetry,
  * while this observer emits per-request and per-stream spans.
  * <p>
- * <strong>Tracing context limitation:</strong> This observer does not make its server spans current during
- * resource methods or application callbacks, and exposes no request-to-context accessor.
- * {@link Span#current()} therefore does not automatically refer to the Soklet server span. Application,
- * JDBC, and outbound HTTP spans do not automatically become its children and can start separate traces.
- * Applications requiring that trace continuity need additional request-context integration.
+ * Register {@link #requestInterceptor()} alongside this observer to make its HTTP or SSE handshake
+ * span current during synchronous resource handling. MCP handlers can use
+ * {@link #openMcpRequestScope(McpRequestContext)} with try-with-resources.
  * <p>
  * The {@code soklet.server.type} attribute uses {@code http}, {@code sse}, or {@code mcp},
  * matching the metrics vocabulary wherever that attribute is emitted. In 2.0.0, HTTP spans retain
@@ -227,6 +229,95 @@ public final class OpenTelemetryLifecycleObserver implements LifecycleObserver, 
 		return this.httpRequestSpans.size()
 				+ this.mcpRequestSpans.size()
 				+ this.sseConnectionSpans.size();
+	}
+
+	/**
+	 * Returns an interceptor that makes the active HTTP or SSE handshake span current during
+	 * synchronous request interception and response generation. Install this same observer in the
+	 * lifecycle observer list. Streaming producers and asynchronous work need explicit context propagation.
+	 *
+	 * @return the tracing request interceptor
+	 * @since 2.1.0
+	 */
+	@NonNull
+	public RequestInterceptor requestInterceptor() {
+		return requestInterceptor(RequestInterceptor.defaultInstance());
+	}
+
+	/**
+	 * Decorates an application's interceptor with the same scope as {@link #requestInterceptor()}.
+	 * Routing uses the request supplied by the delegate. Its {@code interceptRequest} callback and
+	 * resource method see the span associated with the original dispatch, even if the delegate
+	 * substitutes a different request or ID. The adapter closes the scope on return or failure.
+	 * If the tracer throws a runtime exception opening or closing the scope, application processing continues.
+	 *
+	 * @param delegate the application's request interceptor
+	 * @return the tracing request interceptor
+	 * @since 2.1.0
+	 */
+	@NonNull
+	public RequestInterceptor requestInterceptor(@NonNull RequestInterceptor delegate) {
+		requireNonNull(delegate);
+		return new RequestInterceptor() {
+			// The span is created after wrapRequest selects the effective request. Carry the original
+			// identity only across its synchronous dispatch, including nested requests on the same thread.
+			private final ThreadLocal<Request> originalRequest = new ThreadLocal<>();
+
+			@Override
+			public void wrapRequest(@NonNull ServerType serverType, @NonNull Request request,
+					@NonNull Consumer<@NonNull Request> processor) {
+				delegate.wrapRequest(serverType, request, effectiveRequest -> {
+					Request previous = this.originalRequest.get();
+					this.originalRequest.set(request);
+					try {
+						processor.accept(effectiveRequest);
+					} finally {
+						if (previous == null) this.originalRequest.remove();
+						else this.originalRequest.set(previous);
+					}
+				});
+			}
+
+			@Override
+			public void interceptRequest(@NonNull ServerType serverType, @NonNull Request request,
+					@Nullable ResourceMethod resourceMethod,
+					@NonNull Function<@NonNull Request, @NonNull MarshaledResponse> responseGenerator,
+					@NonNull Consumer<@NonNull MarshaledResponse> responseWriter) {
+				Request original = this.originalRequest.get();
+				SpanState state = httpRequestSpans.get(new IdentityKey<>(original == null ? request : original));
+				try (Scope ignored = openRequestScope(state == null ? null : state.span())) {
+					delegate.interceptRequest(serverType, request, resourceMethod, responseGenerator, responseWriter);
+				}
+			}
+		};
+	}
+
+	/**
+	 * Makes the admitted MCP request's server span current on the calling thread. Use the request's
+	 * original context and close the returned scope on the same thread, preferably with
+	 * try-with-resources. With no active span, the returned scope preserves the caller's context.
+	 * The adapter isolates runtime exceptions from the tracer when opening or closing the scope.
+	 *
+	 * @param context the admitted MCP request context supplied to application code
+	 * @return a scope to close after synchronous application work
+	 * @since 2.1.0
+	 */
+	@NonNull
+	public Scope openMcpRequestScope(@NonNull McpRequestContext context) {
+		McpSpanState state = this.mcpRequestSpans.get(new IdentityKey<>(requireNonNull(context)));
+		return openRequestScope(state == null ? null : state.span());
+	}
+
+	@NonNull
+	private Scope openRequestScope(@Nullable Span span) {
+		if (span == null)
+			return Scope.noop();
+		try {
+			Scope scope = requireNonNull(span.makeCurrent());
+			return () -> safelyRun(scope::close);
+		} catch (RuntimeException unavailable) {
+			return Scope.noop();
+		}
 	}
 
 	@Override

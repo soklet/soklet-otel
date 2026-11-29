@@ -28,12 +28,9 @@ The lifecycle observer creates OpenTelemetry server spans for HTTP requests, str
 connections, and admitted MCP requests. HTTP/SSE spans use Soklet's parsed HTTP W3C trace context when
 available; MCP spans use only the validated trace context carried in MCP metadata.
 
-**Tracing context limitation:** The observer does not make its server spans current during resource
-methods or other application callbacks, and it exposes no request-to-context accessor. `Span.current()`
-does not automatically refer to the Soklet server span. Spans created by application code, JDBC, or
-outbound HTTP instrumentation do not automatically become its children and can start separate traces.
-Applications requiring that trace continuity need additional request-context integration.
-
+With adapter 2.1.0, installing the observer's request interceptor makes the server span
+current during HTTP resource methods and SSE handshakes. An MCP handler can open a scope for its
+admitted request. See [Application span scopes](#application-span-scopes).
 
 Its only dependency other than [Soklet](https://www.soklet.com) is [opentelemetry-java](https://github.com/open-telemetry/opentelemetry-java) (the Java implementation of the OpenTelemetry API).
 
@@ -45,11 +42,13 @@ Like [Soklet](https://www.soklet.com), Java 21+ is required.
 <dependency>
   <groupId>com.soklet</groupId>
   <artifactId>soklet-otel</artifactId>
-  <version>2.0.0</version>
+  <version>2.1.0</version>
 </dependency>
 ```
 
-Version 2.0.0 requires Java 21 or later and is built and tested against Soklet 4.0.0.
+Version 2.1.0 requires Java 21 or later. It is built against Soklet 4.0.0 and is
+the supported integration for Soklet 4.0.0 and 4.1.0. For Soklet 4.1.0,
+declare `com.soklet:soklet:4.1.0` alongside the integration JAR.
 Upgrade build toolchains and deployment runtimes that still use Java 17 before adopting these releases.
 The prior soklet-otel 1.3.1 release targets Soklet 3.5.1. Soklet is a provided dependency of this
 integration, so applications should continue to declare their Soklet dependency explicitly.
@@ -144,8 +143,11 @@ HTTP metric names depend on the selected strategy (default: `SEMCONV`):
 | `http.server.response.body.size` | `soklet.server.response.body.size` | Histogram, `By` |
 
 Request-body size is encoded payload bytes as transferred with `SEMCONV` (excluding headers
-and transfer framing), or handler-visible bytes with `SOKLET`. Response-body size uses the
-finalized marshaled representation under both strategies, before any later transport gzip.
+and transfer framing), or handler-visible bytes with `SOKLET`. For finite responses, adapter 2.1.0
+records zero bytes for `HEAD` under `SEMCONV`, including timeout responses. For other methods it records
+the encoded payload length from the built-in Soklet 4.1 HTTP transport, including dynamic gzip, and falls
+back to the finalized marshaled body length when encoding feedback is unavailable. `SOKLET` uses the
+finalized marshaled body length.
 
 HTTP requests shed with 503 before handler dispatch create no request span or
 `http.server.request.duration` sample; they increment `soklet.server.requests.rejected`.
@@ -182,9 +184,13 @@ Soklet-specific metrics (all strategies):
 - `soklet.sse.comments.payload.size`
 - `soklet.sse.comments.queue.depth`
 - `soklet.sse.comments.dropped`
-- `soklet.sse.broadcast.attempted`
+- `soklet.sse.broadcast.attempted` counts offers to open connection queues in Soklet 4.1 (enqueued plus dropped)
 - `soklet.sse.broadcast.enqueued`
-- `soklet.sse.broadcast.dropped`
+- `soklet.sse.broadcast.dropped` counts offers refused by a full queue in Soklet 4.1
+
+Core supplies these counts. Soklet 4.0.0 could count a closed connection still
+registered with its broadcaster as both attempted and dropped. After upgrading
+to 4.1.0, those counters can fall even with the same traffic and queue capacity.
 
 The throwable counter uses the same attributes as request duration: `http.request.method`,
 `http.response.status_code`, and optional `error.type` containing the first relevant throwable's class
@@ -363,6 +369,31 @@ value as their remote parent. The trace ID, parent ID, flags, and `tracestate` a
 MCP metadata produces a root span; the observer never falls back to the physical HTTP request's trace context,
 the current OpenTelemetry `Context`, a link, or baggage.
 
+### Application span scopes
+
+Register the same observer as a lifecycle observer and as the source of your request interceptor:
+
+```java
+OpenTelemetryLifecycleObserver tracing = OpenTelemetryLifecycleObserver.fromOpenTelemetry(openTelemetry);
+SokletConfig config = SokletConfig.withHttpServer(HttpServer.fromPort(8080))
+    .lifecycleObservers(List.of(tracing))
+    .requestInterceptor(tracing.requestInterceptor())
+    .build();
+```
+
+If you already have an interceptor, pass it to `tracing.requestInterceptor(existingInterceptor)`.
+During its synchronous `interceptRequest` callback and the resource method, `Span.current()` returns
+the HTTP request or SSE handshake span. Application, JDBC, and outbound HTTP spans created there
+can inherit it as their parent. Request replacement preserves the original dispatch's span.
+
+An MCP handler can use `try (var scope = tracing.openMcpRequestScope(context)) { ... }` with its
+admitted `McpRequestContext`. Close the scope on the thread that opened it. Both integrations
+close the tracing scope on exit. If the tracing provider throws a runtime exception while opening or closing
+the scope, the handler still runs once and keeps its own result or exception.
+For asynchronous work or an HTTP streaming producer, capture
+`Context.current()` during the handler and use the captured context's `wrap` or `makeCurrent`
+around the work on its execution thread.
+
 ### MCP request spans
 
 `SpanPolicy.recordMcpRequestSpans()` defaults to `true` when an application installs the observer. One span
@@ -459,7 +490,7 @@ to implement it.
   `SEMCONV` and `SOKLET`; the naming strategy changes HTTP names only.
 - With `SEMCONV`, `http.server.request.body.size` records the encoded payload size required by the OpenTelemetry HTTP semantic conventions, so a transparently decompressed gzip request reports its compressed size. With `SOKLET`, `soklet.server.request.body.size` records the handler-visible body size instead.
 - If Soklet rejects an oversized request before its complete encoded payload size is known, the `SEMCONV` body-size sample is omitted instead of recording an inaccurate zero.
-- `http.server.response.body.size` records the finalized [`MarshaledResponse`](https://javadoc.soklet.com/com/soklet/MarshaledResponse.html) size. If Soklet's HTTP transport applies dynamic gzip afterward, this remains the pre-compression size; already-encoded response bodies report their encoded size normally.
+- With adapter 2.1.0, `http.server.response.body.size` records zero bytes for HEAD on Soklet 4.0 and 4.1. For other methods it includes dynamic compression on the built-in 4.1 HTTP transport and uses the finalized marshaled body length when encoding feedback is unavailable.
 - [`snapshot()`](<https://javadoc.soklet.com/com/soklet/MetricsCollector.html#snapshot()>) / [`snapshotText(SnapshotTextOptions)`](<https://javadoc.soklet.com/com/soklet/MetricsCollector.html#snapshotText(com.soklet.MetricsCollector.SnapshotTextOptions)>) from
   [`MetricsCollector`](https://javadoc.soklet.com/com/soklet/MetricsCollector.html)
   are not implemented here; use your OpenTelemetry backend/exporter to query metrics.

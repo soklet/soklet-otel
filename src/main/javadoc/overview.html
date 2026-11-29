@@ -29,14 +29,14 @@
     Soklet's parsed HTTP W3C trace context as the remote parent when available; admitted MCP request spans use
     only validated trace context carried in MCP metadata.
     <p>
-      <strong>Tracing context limitation:</strong> The observer does not make its server spans current
-      during resource methods or application callbacks and exposes no request-to-context accessor.
-      <code>Span.current()</code> does not automatically refer to the Soklet server span. Application,
-      JDBC, and outbound HTTP spans do not automatically become its children and can start separate
-      traces. Applications requiring that trace continuity need additional request-context integration.
+      Install the observer's <code>requestInterceptor()</code> to make its server span current during
+      HTTP and SSE handshake resource methods. Pass an existing application interceptor to
+      <code>requestInterceptor(delegate)</code> to preserve its wrapping and response behavior.
+      MCP handlers can use <code>openMcpRequestScope(context)</code> with try-with-resources.
     </p>
     <br/><br/>
-    Version <code>2.0.0</code> targets provided Soklet <code>4.0.0</code>. The prior soklet-otel 1.3.1 release
+    Version <code>2.1.0</code> is built against provided Soklet <code>4.0.0</code> and supports
+    Soklet <code>4.0.0</code> and <code>4.1.0</code>. The prior soklet-otel 1.3.1 release
     targets Soklet 3.5.1.
     <p>
       Builders do not read or initialize <code>GlobalOpenTelemetry</code>. Without an explicit SDK, meter,
@@ -59,7 +59,7 @@
       <code>[.005,.01,.025,.05,.075,.1,.25,.5,.75,1,2.5,5,7.5,10]</code> under both naming strategies.
       SDK Views can override the bucket advice.
     </p>
-    <h2>HTTP metrics and span vocabulary in 2.0.0</h2>
+    <h2>HTTP metrics and span vocabulary</h2>
     <table>
       <caption>HTTP metric naming strategies (default: SEMCONV)</caption>
       <thead><tr><th>SEMCONV name</th><th>SOKLET name</th><th>Kind and unit</th></tr></thead>
@@ -73,7 +73,7 @@
     <p>
       Request-body size uses encoded payload bytes as transferred (excluding headers and transfer framing)
       under <code>SEMCONV</code>, and handler-visible bytes under <code>SOKLET</code>.
-      Response-body size uses the finalized marshaled representation under either strategy, before later transport gzip.
+      Starting with adapter 2.1.0, <code>SEMCONV</code> records zero bytes for HEAD. For other methods it records the encoded payload length from the built-in Soklet 4.1 HTTP transport, including dynamic gzip, and falls back to the finalized marshaled body length when encoding feedback is unavailable. <code>SOKLET</code> uses the finalized marshaled body length.
       All other metric names are independent of the naming strategy.
     </p>
     <p>
