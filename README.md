@@ -508,6 +508,9 @@ to implement it.
   manually constructed MCP events with their own endpoint, method, or protocol-code vocabulary.
 - Soklet request-validation exceptions that produce a 4xx HTTP response leave server span status unset;
   unexpected server failures continue to record exception events and ERROR status.
+  With Soklet 4.1, an unexpected value-converter failure returns HTTP 500 and is recorded this way; the exception
+  event's stack trace includes cause messages, which can contain the submitted value. Catch expected parser
+  exceptions in the converter and return `ValueConversionResult.invalid(...)` instead.
 - HTTP request/response-write and SSE event/comment write/delivery-lag histograms advise second-based
   boundaries `[0.005, 0.01, 0.025, 0.05, 0.075, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10]`.
   This applies under both naming strategies; SDK Views can override the advice.
