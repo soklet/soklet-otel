@@ -200,7 +200,7 @@ with `SOKLET`, it has `soklet.server.type` and `http.route` (including `_unmatch
 An invocation with two observed throwables increments the counter by two. Throwable messages,
 stack traces, and attributes from later throwables are not exported by this counter.
 
-MCP metrics in 2.0.0 map all 24 [`McpMetricsEvent`](https://javadoc.soklet.com/com/soklet/McpMetricsEvent.html) variants to exactly
+MCP metrics map all 24 [`McpMetricsEvent`](https://javadoc.soklet.com/com/soklet/McpMetricsEvent.html) variants to exactly
 22 dedicated `soklet.mcp.*` instruments plus the existing shared transport-failure instrument:
 
 | Instrument | Kind and unit | Exact attributes |
