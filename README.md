@@ -38,17 +38,23 @@ Like [Soklet](https://www.soklet.com), Java 21+ is required.
 
 ## Installation
 
+To use the integration with Soklet 4.1.0, declare both dependencies:
+
 ```xml
 <dependency>
   <groupId>com.soklet</groupId>
   <artifactId>soklet-otel</artifactId>
   <version>2.1.0</version>
 </dependency>
+<dependency>
+  <groupId>com.soklet</groupId>
+  <artifactId>soklet</artifactId>
+  <version>4.1.0</version>
+</dependency>
 ```
 
 Version 2.1.0 requires Java 21 or later. It is built against Soklet 4.0.0 and is
-the supported integration for Soklet 4.0.0 and 4.1.0. For Soklet 4.1.0,
-declare `com.soklet:soklet:4.1.0` alongside the integration JAR.
+the supported integration for Soklet 4.0.0 and 4.1.0.
 Upgrade build toolchains and deployment runtimes that still use Java 17 before adopting these releases.
 The prior soklet-otel 1.3.1 release targets Soklet 3.5.1. Soklet is a provided dependency of this
 integration, so applications should continue to declare their Soklet dependency explicitly.

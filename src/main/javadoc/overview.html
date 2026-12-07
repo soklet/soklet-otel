@@ -102,7 +102,7 @@
       Standard HTTP instrument names, semantic-convention attributes, and <code>url.scheme=http</code>
       do not change; this migration adds no attributes to metrics that omit them.
     </p>
-    <h2>MCP metrics in 2.0.0</h2>
+    <h2>MCP metrics</h2>
     All 24 modern <code>McpMetricsEvent</code> variants map to exactly 22 dedicated MCP instruments plus the
     existing shared transport-failure instrument. Dedicated MCP names are independent of the HTTP metric naming
     strategy.
@@ -214,7 +214,7 @@
       dispositions use <code>termination_unknown</code>, and unknown outcomes or stream termination reasons
       are classified as errors without abandoning span or metric completion.
     </p>
-    <h2>MCP request spans in 2.0.0</h2>
+    <h2>MCP request spans</h2>
     <p>
       Compared with 1.3.1, MCP spans rename <code>rpc.system</code> to <code>rpc.system.name</code> and
       <code>soklet.mcp.endpoint.class</code> to <code>soklet.mcp.endpoint</code>; the endpoint value is now
