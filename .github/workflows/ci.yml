@@ -61,7 +61,21 @@ jobs:
         with:
           distribution: corretto
           java-version: ${{ matrix.jdk }}
-          cache: maven
+
+      # Use the same absolute path as setup-java so a version-only POM
+      # change can reuse the existing Linux x64 dependency cache.
+      - name: Locate Maven repository
+        id: maven
+        run: printf 'repository=%s\n' "$HOME/.m2/repository" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Maven dependencies
+        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae # v5.0.5
+        with:
+          path: ${{ steps.maven.outputs.repository }}
+          key: adapter-maven-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('soklet-otel/pom.xml') }}
+          restore-keys: |
+            adapter-maven-${{ runner.os }}-${{ runner.arch }}-
+            setup-java-${{ runner.os }}-x64-maven-
 
       - name: Resolve core Javadoc from the POM dependency
         shell: bash

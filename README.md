@@ -28,7 +28,7 @@ The lifecycle observer creates OpenTelemetry server spans for HTTP requests, str
 connections, and admitted MCP requests. HTTP/SSE spans use Soklet's parsed HTTP W3C trace context when
 available; MCP spans use only the validated trace context carried in MCP metadata.
 
-With adapter 2.1.0, installing the observer's request interceptor makes the server span
+Installing the observer's request interceptor makes the server span
 current during HTTP resource methods and SSE handshakes. An MCP handler can open a scope for its
 admitted request. See [Application span scopes](#application-span-scopes).
 
@@ -38,26 +38,20 @@ Like [Soklet](https://www.soklet.com), Java 21+ is required.
 
 ## Installation
 
-To use the integration with Soklet 4.1.0, declare both dependencies:
+Soklet is a provided dependency. Declare it alongside the adapter.
 
 ```xml
 <dependency>
   <groupId>com.soklet</groupId>
   <artifactId>soklet-otel</artifactId>
-  <version>2.1.0</version>
+  <version>2.1.1</version>
 </dependency>
 <dependency>
   <groupId>com.soklet</groupId>
   <artifactId>soklet</artifactId>
-  <version>4.1.0</version>
+  <version>4.2.0</version>
 </dependency>
 ```
-
-Version 2.1.0 requires Java 21 or later. It is built against Soklet 4.0.0 and is
-the supported integration for Soklet 4.0.0 and 4.1.0.
-Upgrade build toolchains and deployment runtimes that still use Java 17 before adopting these releases.
-The prior soklet-otel 1.3.1 release targets Soklet 3.5.1. Soklet is a provided dependency of this
-integration, so applications should continue to declare their Soklet dependency explicitly.
 
 ## Usage
 
@@ -94,13 +88,25 @@ SokletConfig config = SokletConfig.withHttpServer(
 ).build();
 ```
 
-The tracing observer neither writes log events to stderr nor exports
-OpenTelemetry logs. Configuring it replaces Soklet's unconfigured default
-observer. Add an application logging observer to the same collection, or
-include [`LifecycleObserver.defaultInstance()`](<https://javadoc.soklet.com/com/soklet/LifecycleObserver.html#defaultInstance()>)
-for stderr logging. Custom observers inherit a no-op log callback in Soklet
-4.0.0; see [Event Logging](https://www.soklet.com/docs/request-lifecycle#event-logging)
-for application log routing.
+Configuring the tracing observer replaces Soklet's default stderr logger.
+The adapter exports traces and metrics. Your application chooses where to
+send logs. Register a log handler alongside the tracing
+observer. This example keeps stderr and counts the log events.
+
+```java
+var tracing = OpenTelemetryLifecycleObserver.fromOpenTelemetry(openTelemetry);
+var logCount = new java.util.concurrent.atomic.LongAdder();
+var logs = com.soklet.LifecycleObserver.fromLogEventHandler(event -> logCount.increment());
+var config = SokletConfig.withHttpServer(HttpServer.fromPort(8080))
+    .lifecycleObservers(List.of(tracing, logs, com.soklet.LifecycleObserver.defaultInstance()))
+    .requestInterceptor(tracing.requestInterceptor())
+    .build();
+```
+
+Remove `defaultInstance()` from the list to disable stderr. Keep the callback
+thread-safe and quick because it can run on a selector thread. Close the
+tracing observer after Soklet stops.
+See [Event Logging](https://www.soklet.com/docs/request-lifecycle#event-logging).
 
 Related API references:
 
@@ -149,9 +155,9 @@ HTTP metric names depend on the selected strategy (default: `SEMCONV`):
 | `http.server.response.body.size` | `soklet.server.response.body.size` | Histogram, `By` |
 
 Request-body size is encoded payload bytes as transferred with `SEMCONV` (excluding headers
-and transfer framing), or handler-visible bytes with `SOKLET`. For finite responses, adapter 2.1.0
+and transfer framing), or handler-visible bytes with `SOKLET`. For finite responses, the adapter
 records zero bytes for `HEAD` under `SEMCONV`, including timeout responses. For other methods it records
-the encoded payload length from the built-in Soklet 4.1 HTTP transport, including dynamic gzip, and falls
+the encoded payload length from the built-in HTTP transport, including dynamic gzip, and falls
 back to the finalized marshaled body length when encoding feedback is unavailable. `SOKLET` uses the
 finalized marshaled body length.
 
@@ -190,13 +196,16 @@ Soklet-specific metrics (all strategies):
 - `soklet.sse.comments.payload.size`
 - `soklet.sse.comments.queue.depth`
 - `soklet.sse.comments.dropped`
-- `soklet.sse.broadcast.attempted` counts offers to open connection queues in Soklet 4.1 (enqueued plus dropped)
+- `soklet.sse.broadcast.attempted` counts offers to open connection queues (enqueued plus dropped)
 - `soklet.sse.broadcast.enqueued`
-- `soklet.sse.broadcast.dropped` counts offers refused by a full queue in Soklet 4.1
+- `soklet.sse.broadcast.dropped` counts offers refused by a full queue
 
-Core supplies these counts. Soklet 4.0.0 could count a closed connection still
-registered with its broadcaster as both attempted and dropped. After upgrading
-to 4.1.0, those counters can fall even with the same traffic and queue capacity.
+The built-in SSE server can write several events together.
+The collector still records each event. For example, broadcasting three
+events to two open connections with room for all three adds six to both
+the attempted and enqueued counters. Events written together share their
+write duration and delivery lag. Summing the durations can overstate the
+time spent writing to the socket.
 
 The throwable counter uses the same attributes as request duration: `http.request.method`,
 `http.response.status_code`, and optional `error.type` containing the first relevant throwable's class
@@ -205,6 +214,10 @@ responses from error classification; other observed failures still qualify. With
 with `SOKLET`, it has `soklet.server.type` and `http.route` (including `_unmatched`).
 An invocation with two observed throwables increments the counter by two. Throwable messages,
 stack traces, and attributes from later throwables are not exported by this counter.
+
+When the MCP metrics queue fills, the OpenTelemetry collector sees only
+delivered events. A missing start or finish can skew an active count even
+after the queue drains. Only the built-in collector corrects these gauges. Use server diagnostics for current activity during overload.
 
 MCP metrics map all 24 [`McpMetricsEvent`](https://javadoc.soklet.com/com/soklet/McpMetricsEvent.html) variants to exactly
 22 dedicated `soklet.mcp.*` instruments plus the existing shared transport-failure instrument:
@@ -332,7 +345,7 @@ and work after the finish callback. A slow observer placed earlier in the
 composed start callback is also outside that span. The request-duration metric
 uses Soklet's supplied monotonic duration and can cover a different interval.
 
-The core's public enum vocabularies may grow in 4.x. Unrecognized server types
+Unrecognized server types
 use `soklet.server.type=unknown`; unrecognized shutdown dispositions use
 `termination_unknown`. Unrecognized request outcomes and stream termination
 reasons are recorded as errors while still completing spans and metrics.
@@ -393,7 +406,9 @@ the HTTP request or SSE handshake span. Application, JDBC, and outbound HTTP spa
 can inherit it as their parent. Request replacement preserves the original dispatch's span.
 
 An MCP handler can use `try (var scope = tracing.openMcpRequestScope(context)) { ... }` with its
-admitted `McpRequestContext`. Close the scope on the thread that opened it. Both integrations
+admitted `McpRequestContext`. The built-in MCP workers do not
+inherit the submitting thread's `InheritableThreadLocal` values. Open the
+scope inside the handler and close it on the same thread. Both integrations
 close the tracing scope on exit. If the tracing provider throws a runtime exception while opening or closing
 the scope, the handler still runs once and keeps its own result or exception.
 For asynchronous work or an HTTP streaming producer, capture
@@ -445,34 +460,15 @@ produce custom JSON-RPC error codes own the cardinality and confidentiality of t
 
 Trace IDs belong in spans and logs, not metric labels. If you need metrics-to-trace drill-down, use OpenTelemetry exemplars in your metrics pipeline rather than adding trace IDs as attributes.
 
-## Server-Type Attribute Migration in 2.0.0
+## Server type
 
-Custom `MetricsCollector` overrides must use `@NonNull Integer` for the
-`attempted`, `enqueued`, and `dropped` parameters of `didBroadcastSseEvent`
-and `didBroadcastSseComment`. Recompile integrations against the matching
-core and OTel artifacts; the exported metric names, values, and attributes
-are unchanged by this signature correction.
+The `soklet.server.type` attribute uses `http` for HTTP (including streaming
+responses), `sse` for SSE and `mcp` for MCP in both metrics and spans.
 
-Metrics and spans use the same `soklet.server.type` vocabulary: `http` for HTTP
-(including streaming responses), `sse` for SSE, and `mcp` for MCP. Update HTTP metric
-filters, dashboards, and alerts from `standard_http` to `http`, and SSE span filters
-from `server_sent_event` to `sse`. HTTP spans retain `http`; SSE metrics retain `sse`,
-and MCP retains `mcp` across both signals.
-
-Soklet 4.0.0 also renames the Java enum constant `ServerType.STANDARD_HTTP` to
-`ServerType.HTTP` without an alias. Update Java references and recompile;
-the explicit OpenTelemetry value for HTTP remains lowercase `http`.
-
-The HTTP metric-label change affects the Soklet connection, request-acceptance,
-request-read-failure, and transport-failure counters under both naming strategies,
-including `SEMCONV`. Request-handling and response-write metrics (including
-`soklet.server.request.throwables`) carry `soklet.server.type` only under `SOKLET`.
-Standard HTTP instrument names, semantic-convention attributes, and `url.scheme=http`
-are unchanged; this migration adds no attributes to metrics that omit them.
-
-The MCP protocol-error counter now uses decimal-string `rpc.response.status_code`,
-matching MCP spans, in place of long-valued `rpc.jsonrpc.error_code`. Update metric
-queries and attribute-type expectations when upgrading to 2.0.0.
+Connection, request acceptance, read failure and transport failure counters
+include the attribute under both naming strategies. Request handling and
+response write metrics, including `soklet.server.request.throwables`, include
+it only under `SOKLET`.
 
 ## MCP telemetry integration
 
@@ -496,7 +492,6 @@ to implement it.
   `SEMCONV` and `SOKLET`; the naming strategy changes HTTP names only.
 - With `SEMCONV`, `http.server.request.body.size` records the encoded payload size required by the OpenTelemetry HTTP semantic conventions, so a transparently decompressed gzip request reports its compressed size. With `SOKLET`, `soklet.server.request.body.size` records the handler-visible body size instead.
 - If Soklet rejects an oversized request before its complete encoded payload size is known, the `SEMCONV` body-size sample is omitted instead of recording an inaccurate zero.
-- With adapter 2.1.0, `http.server.response.body.size` records zero bytes for HEAD on Soklet 4.0 and 4.1. For other methods it includes dynamic compression on the built-in 4.1 HTTP transport and uses the finalized marshaled body length when encoding feedback is unavailable.
 - [`snapshot()`](<https://javadoc.soklet.com/com/soklet/MetricsCollector.html#snapshot()>) / [`snapshotText(SnapshotTextOptions)`](<https://javadoc.soklet.com/com/soklet/MetricsCollector.html#snapshotText(com.soklet.MetricsCollector.SnapshotTextOptions)>) from
   [`MetricsCollector`](https://javadoc.soklet.com/com/soklet/MetricsCollector.html)
   are not implemented here; use your OpenTelemetry backend/exporter to query metrics.
@@ -514,7 +509,7 @@ to implement it.
   manually constructed MCP events with their own endpoint, method, or protocol-code vocabulary.
 - Soklet request-validation exceptions that produce a 4xx HTTP response leave server span status unset;
   unexpected server failures continue to record exception events and ERROR status.
-  With Soklet 4.1, an unexpected value-converter failure returns HTTP 500 and is recorded this way; the exception
+  An unexpected value-converter failure returns HTTP 500 and is recorded this way. The exception
   event's stack trace includes cause messages, which can contain the submitted value. Catch expected parser
   exceptions in the converter and return `ValueConversionResult.invalid(...)` instead.
 - HTTP request/response-write and SSE event/comment write/delivery-lag histograms advise second-based
@@ -522,7 +517,6 @@ to implement it.
   This applies under both naming strategies; SDK Views can override the advice.
 - `soklet.sse.stream.duration` advises long-lived bucket boundaries
   (1s, 10s, 60s, 5m, 30m, 1h, 4h, 24h) instead of OpenTelemetry's request-oriented defaults.
-  Its bucket layout changed in 1.3.0 - recheck any dashboards or alerts that referenced its previous defaults.
 - The MCP request, request-stream, and subscription histogram boundaries are listed in the MCP table
   section above. There is no MCP session-duration instrument.
 

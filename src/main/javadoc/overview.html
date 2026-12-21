@@ -34,10 +34,11 @@
       <code>requestInterceptor(delegate)</code> to preserve its wrapping and response behavior.
       MCP handlers can use <code>openMcpRequestScope(context)</code> with try-with-resources.
     </p>
-    <br/><br/>
-    Version <code>2.1.0</code> is built against provided Soklet <code>4.0.0</code> and supports
-    Soklet <code>4.0.0</code> and <code>4.1.0</code>. The prior soklet-otel 1.3.1 release
-    targets Soklet 3.5.1.
+    <p>
+      Register <code>LifecycleObserver.fromLogEventHandler</code>
+      alongside the tracing observer to route logs. Include
+      <code>LifecycleObserver.defaultInstance()</code> to keep stderr logging.
+    </p>
     <p>
       Builders do not read or initialize <code>GlobalOpenTelemetry</code>. Without an explicit SDK, meter,
       or tracer, they resolve the global only when <code>build()</code> is called. Both integrations use
@@ -73,7 +74,7 @@
     <p>
       Request-body size uses encoded payload bytes as transferred (excluding headers and transfer framing)
       under <code>SEMCONV</code>, and handler-visible bytes under <code>SOKLET</code>.
-      Starting with adapter 2.1.0, <code>SEMCONV</code> records zero bytes for HEAD. For other methods it records the encoded payload length from the built-in Soklet 4.1 HTTP transport, including dynamic gzip, and falls back to the finalized marshaled body length when encoding feedback is unavailable. <code>SOKLET</code> uses the finalized marshaled body length.
+      <code>SEMCONV</code> records zero bytes for HEAD. For other methods it records the encoded payload length from the built-in HTTP transport, including dynamic gzip, and falls back to the finalized marshaled body length when encoding feedback is unavailable. <code>SOKLET</code> uses the finalized marshaled body length.
       All other metric names are independent of the naming strategy.
     </p>
     <p>
@@ -88,19 +89,11 @@
       Throwable messages, stack traces, and attributes from later throwables are not exported by the counter.
     </p>
     <p>
-      In 2.0.0, metrics and spans share the <code>soklet.server.type</code> vocabulary:
-      <code>http</code> (including streaming HTTP), <code>sse</code>, or <code>mcp</code>.
-      Migrate HTTP metric filters from <code>standard_http</code> to <code>http</code> and SSE span filters
-      from <code>server_sent_event</code> to <code>sse</code>. HTTP spans retain <code>http</code>;
-      SSE metrics retain <code>sse</code>, and MCP retains <code>mcp</code> across both signals.
-    </p>
-    <p>
-      The HTTP metric-label change affects Soklet connection, request-acceptance, request-read-failure,
-      and transport-failure counters under both naming strategies, including <code>SEMCONV</code>.
-      Request-handling and response-write metrics (including <code>soklet.server.request.throwables</code>)
-      carry <code>soklet.server.type</code> only under <code>SOKLET</code>.
-      Standard HTTP instrument names, semantic-convention attributes, and <code>url.scheme=http</code>
-      do not change; this migration adds no attributes to metrics that omit them.
+      Metrics and spans use the same <code>soklet.server.type</code> values.
+      These are <code>http</code> (including streaming HTTP), <code>sse</code> and <code>mcp</code>.
+      Connection, request acceptance, read failure and transport failure counters include the
+      attribute under both naming strategies. Request handling and response write metrics,
+      including <code>soklet.server.request.throwables</code>, include it only under <code>SOKLET</code>.
     </p>
     <h2>MCP metrics</h2>
     All 24 modern <code>McpMetricsEvent</code> variants map to exactly 22 dedicated MCP instruments plus the
@@ -210,18 +203,15 @@
       They exclude <code>RequestInterceptor.wrapRequest</code> work before dispatch reaches the start callback,
       earlier composed start observers, and work after the finish callback. Request-duration metrics use
       Soklet's supplied monotonic interval and may cover a different period.
-      Core enum vocabularies may grow in 4.x: unknown server types use <code>unknown</code>, unknown shutdown
+      Unknown server types use <code>unknown</code>, unknown shutdown
       dispositions use <code>termination_unknown</code>, and unknown outcomes or stream termination reasons
       are classified as errors without abandoning span or metric completion.
     </p>
     <h2>MCP request spans</h2>
     <p>
-      Compared with 1.3.1, MCP spans rename <code>rpc.system</code> to <code>rpc.system.name</code> and
-      <code>soklet.mcp.endpoint.class</code> to <code>soklet.mcp.endpoint</code>; the endpoint value is now
-      the registered path rather than a Java class name. The old long-valued span attribute
-      <code>rpc.jsonrpc.error_code</code> becomes decimal-string <code>rpc.response.status_code</code>.
-      Update trace queries and attribute-type expectations. The protocol-error metric also uses
-      decimal-string <code>rpc.response.status_code</code>.
+      MCP spans use <code>rpc.system.name</code> and record the registered path in
+      <code>soklet.mcp.endpoint</code>. The protocol error counter and request spans
+      use a decimal string for <code>rpc.response.status_code</code>.
     </p>
     <p>
       When an application installs <code>OpenTelemetryLifecycleObserver</code>, the default-on
@@ -278,38 +268,6 @@
       opt-ins may add only <code>client.address</code> and Soklet's server-generated
       <code>soklet.request.id</code>; they never expose the MCP JSON-RPC request ID. Application-supplied custom
       names and error codes, SDK sampling/export/retention, and opt-in values remain operator-owned.
-    </p>
-    <h2>MCP tracing migration</h2>
-    <p>
-      The legacy <code>soklet.mcp.sessions.*</code> and <code>soklet.mcp.session.duration</code> instruments and
-      observer callbacks <code>didCreateMcpSession</code>, <code>didTerminateMcpSession</code>,
-      <code>didEstablishMcpSseStream</code>, and <code>didTerminateMcpSseStream</code> are removed. The
-      <code>SpanPolicy.recordMcpSessionEvents</code> and <code>recordMcpSseStreamSpans</code> controls and their
-      builder setters are also removed. <code>recordMcpRequestSpans</code> remains with modern admitted-request
-      semantics. The default <code>SpanNamingStrategy.mcpRequestSpanName(McpRequestContext)</code> replaces the old
-      request-shaped method; custom strategies do not need to implement it. The legacy MCP-SSE naming method is
-      absent, and old MCP naming overrides are no longer invoked.
-    </p>
-    <p>
-      Relative to released 1.3.1, the verified 2.0.0 public API delta is 13 removals and 4 additions. The four additions
-      are the modern metric callback, modern request start and finish callbacks, and context-shaped naming method;
-      the 13 removals include the two legacy session-policy controls named above. The 2.0.0 release verification contract runs the
-      complete module and Javadoc build against exact Soklet 4.0.0.
-    </p>
-    <p>
-      The exact V20 span contract is exercised by
-      <code>OpenTelemetryMcpLifecycleObserverTests#mcpMetadataTraceContextIsTheOnlyRemoteParentAndPreservesTraceState</code>,
-      <code>#mcpSpanUsesExactDefaultAndCustomNamesAttributesAndTerminalSemantics</code>,
-      <code>#allMcpRequestOutcomesMapToExactStatusAndErrorVocabulary</code>,
-      <code>#mcpRequestSpanStaysOpenUntilTerminalFinishAcrossStreamAndSubscriptionLifetimes</code>,
-      <code>#mcpPolicyAndNamingAreModernAdditiveAndLegacySessionControlsRemainAbsent</code>,
-      <code>#mcpTelemetryFailuresAreContainedAndReleaseStateExactlyOnce</code>,
-      <code>#concurrentMcpSpansRemainContextIsolatedAndCloseDrainsEveryState</code>, and
-      <code>#mcpSpanProjectionExcludesSensitiveContextAndHttpFallbackCanaries</code>.
-      <code>OpenTelemetryLifecycleObserverTests#legacyMcpSessionTracingSurfacesRemainAbsentAndModernRequestCallbacksAreImplemented</code>
-      freezes the public boundary. The release verification contract runs the full test suite on
-      JDK 21 and 25 and builds the package, sources, attached Javadocs, and standalone Javadocs against exact
-      Soklet 4.0.0.
     </p>
     <br/>
     <strong>Please refer to the official documentation at <a href="https://www.soklet.com" target="_blank">https://www.soklet.com</a>.</strong>

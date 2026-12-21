@@ -84,10 +84,9 @@ import static java.util.Objects.requireNonNull;
  * {@link #openMcpRequestScope(McpRequestContext)} with try-with-resources.
  * <p>
  * The {@code soklet.server.type} attribute uses {@code http}, {@code sse}, or {@code mcp},
- * matching the metrics vocabulary wherever that attribute is emitted. In 2.0.0, HTTP spans retain
- * {@code http}; SSE spans use {@code sse} instead of the legacy value {@code server_sent_event}.
+ * matching the metrics vocabulary wherever that attribute is emitted.
  * <p>
- * This observer inherits Soklet 4.0's no-op log-event callback; it neither
+ * This observer inherits the no-op log callback. It neither
  * prints events to stderr nor exports OpenTelemetry logs. Register an
  * application logging observer alongside it, or include
  * {@link LifecycleObserver#defaultInstance()} for default stderr logging.
@@ -96,6 +95,7 @@ import static java.util.Objects.requireNonNull;
  */
 @ThreadSafe
 public final class OpenTelemetryLifecycleObserver implements LifecycleObserver, AutoCloseable {
+	private static final int MAX_COLLECTED_MARKERS_PER_CALLBACK = 16;
 	@NonNull
 	private static final String DEFAULT_INSTRUMENTATION_NAME;
 	@NonNull
@@ -171,7 +171,8 @@ public final class OpenTelemetryLifecycleObserver implements LifecycleObserver, 
 	// No strong request/span retention: a rejected stream callback can arrive
 	// after its finite response finish, or be omitted when observer capacity is full.
 	private final Set<CompletedStreamRequest> completedFiniteStreamRequests = ConcurrentHashMap.newKeySet();
-	private final ReferenceQueue<Request> completedFiniteStreamRequestQueue = new ReferenceQueue<>();
+	// Absent when stream tracing is disabled. Drop the entire backlog on close.
+	private volatile @Nullable ReferenceQueue<Request> completedFiniteStreamRequestQueue;
 	@NonNull
 	private final ConcurrentMap<IdentityKey<McpRequestContext>, McpSpanState> mcpRequestSpans;
 	@NonNull
@@ -216,6 +217,8 @@ public final class OpenTelemetryLifecycleObserver implements LifecycleObserver, 
 		this.tracer = requireNonNull(builder.resolveTracer());
 		this.spanNamingStrategy = requireNonNull(builder.spanNamingStrategy);
 		this.spanPolicy = requireNonNull(builder.spanPolicy);
+		if (this.spanPolicy.recordHttpRequestSpans() && this.spanPolicy.recordStreamingResponseSpans())
+			this.completedFiniteStreamRequestQueue = new ReferenceQueue<>();
 		this.httpRequestSpans = new ConcurrentHashMap<>();
 		this.mcpRequestSpans = new ConcurrentHashMap<>();
 		this.sseConnectionSpans = new ConcurrentHashMap<>();
@@ -326,6 +329,7 @@ public final class OpenTelemetryLifecycleObserver implements LifecycleObserver, 
 			return;
 
 		drain(this.httpRequestSpans, false);
+		this.completedFiniteStreamRequestQueue = null;
 		this.completedFiniteStreamRequests.clear();
 		drainMcpRequestSpans();
 		drain(this.sseConnectionSpans, true);
@@ -373,7 +377,7 @@ public final class OpenTelemetryLifecycleObserver implements LifecycleObserver, 
 	@Override
 	public void willWriteResponseStream(@NonNull StreamingResponseHandle streamingResponseHandle) {
 		requireNonNull(streamingResponseHandle);
-		if (streamingResponseHandle.getServerType() != ServerType.HTTP) return;
+		if (this.completedFiniteStreamRequestQueue == null || streamingResponseHandle.getServerType() != ServerType.HTTP) return;
 		SpanState state = this.httpRequestSpans.get(new IdentityKey<>(streamingResponseHandle.getRequest()));
 		if (state != null) {
 			synchronized (state) {
@@ -1158,15 +1162,28 @@ public final class OpenTelemetryLifecycleObserver implements LifecycleObserver, 
 		}
 	}
 
-	private boolean recordFiniteStreamCompletion(Request request) {
-		clearCollectedFiniteStreamRequests();
-		return this.completedFiniteStreamRequests.add(new CompletedStreamRequest(request, this.completedFiniteStreamRequestQueue));
-	}
+	private boolean recordFiniteStreamCompletion(@NonNull Request request) {
+		ReferenceQueue<Request> queue = this.completedFiniteStreamRequestQueue;
+		if (queue == null)
+			return false;
 
-	private void clearCollectedFiniteStreamRequests() {
-		Object collected;
-		while ((collected = this.completedFiniteStreamRequestQueue.poll()) != null)
+		// A GC can collect many requests together. Spread that work across callbacks
+		// while keeping every live marker available for late stream notifications.
+		for (int i = 0; i < MAX_COLLECTED_MARKERS_PER_CALLBACK; i++) {
+			var collected = queue.poll();
+			if (collected == null)
+				break;
 			this.completedFiniteStreamRequests.remove(collected);
+		}
+		CompletedStreamRequest marker = new CompletedStreamRequest(request, queue);
+		if (!this.completedFiniteStreamRequests.add(marker))
+			return false;
+		if (this.closed.get()) {
+			// close() may have cleared the set before publication.
+			this.completedFiniteStreamRequests.remove(marker);
+			return false;
+		}
+		return true;
 	}
 
 	private static final class CompletedStreamRequest extends WeakReference<Request> {

@@ -54,6 +54,7 @@ import org.jspecify.annotations.NonNull;
 import org.junit.jupiter.api.Assertions;
 import org.junit.jupiter.api.Test;
 
+import java.lang.ref.Reference;
 import java.lang.reflect.Method;
 import java.net.InetAddress;
 import java.net.InetSocketAddress;
@@ -85,6 +86,66 @@ import static java.util.Objects.requireNonNull;
  * @author <a href="https://www.revetkn.com">Mark Allen</a>
  */
 public class OpenTelemetryLifecycleObserverTests {
+	@Test
+	public void disabledStreamingSpansNeedNoCompletionMarkers() throws Exception {
+		TestHarness harness = TestHarness.create();
+		try (var observer = OpenTelemetryLifecycleObserver.withOpenTelemetry(harness.openTelemetrySdk())
+				.spanPolicy(SpanPolicy.builder().recordStreamingResponseSpans(false).build()).build()) {
+			Request request = Request.fromPath(HttpMethod.GET, "/finite");
+			observer.didStartRequestHandling(ServerType.HTTP, request, null);
+			observer.didFinishRequestHandling(ServerType.HTTP, request, null,
+					MarshaledResponse.fromStatusCode(503), Duration.ZERO, List.of());
+			var attempted = MarshaledResponse.withStatusCode(200).stream(stream -> {}).build();
+			observer.didTerminateResponseStream(new TestStreamingResponseHandle(request, null, attempted, Instant.now()),
+					StreamTermination.with(StreamTerminationReason.BACKPRESSURE, Duration.ZERO).build());
+			Assertions.assertTrue(completionMarkers(observer).isEmpty());
+			Assertions.assertEquals(503L, onlySpan(harness).getAttributes().get(STATUS_CODE_ATTRIBUTE_KEY));
+			Reference.reachabilityFence(request);
+		} finally { harness.openTelemetrySdk().close(); }
+	}
+
+	@Test
+	public void collectedMarkersDrainInBatchesWithoutLosingLateRejectionDeduplication() throws Exception {
+		TestHarness harness = TestHarness.create();
+		try (var observer = OpenTelemetryLifecycleObserver.withOpenTelemetry(harness.openTelemetrySdk()).build()) {
+			List<Request> requests = new ArrayList<>();
+			Set<?> markers = completionMarkers(observer);
+			for (int i = 0; i < 100; i++) {
+				Request request = Request.fromPath(HttpMethod.GET, "/finite");
+				requests.add(request);
+				observer.didStartRequestHandling(ServerType.HTTP, request, null);
+				observer.didFinishRequestHandling(ServerType.HTTP, request, null,
+						MarshaledResponse.fromStatusCode(200), Duration.ZERO, List.of());
+			}
+			// Simulate a single collection burst deterministically, without waiting for GC.
+			Assertions.assertEquals(100, markers.size());
+			for (Object marker : markers)
+				Assertions.assertTrue(((Reference<?>) marker).enqueue());
+
+			Request rejected = Request.fromPath(HttpMethod.GET, "/rejected");
+			observer.didStartRequestHandling(ServerType.HTTP, rejected, null);
+			observer.didFinishRequestHandling(ServerType.HTTP, rejected, null,
+					MarshaledResponse.fromStatusCode(503), Duration.ZERO, List.of());
+			Assertions.assertEquals(100 - 16 + 1, markers.size());
+			var attempted = MarshaledResponse.withStatusCode(200).stream(stream -> {}).build();
+			var handle = new TestStreamingResponseHandle(rejected, null, attempted, Instant.now());
+			var termination = StreamTermination.with(StreamTerminationReason.BACKPRESSURE, Duration.ZERO).build();
+			for (int i = 0; i < 7; i++)
+				observer.didTerminateResponseStream(handle, termination);
+			Assertions.assertEquals(1, markers.size());
+			Assertions.assertEquals(101, harness.spanExporter().getFinishedSpanItems().size());
+			Assertions.assertEquals(0, observer.getActiveSpanCount());
+			Reference.reachabilityFence(requests);
+			Reference.reachabilityFence(rejected);
+		} finally { harness.openTelemetrySdk().close(); }
+	}
+
+	private static Set<?> completionMarkers(OpenTelemetryLifecycleObserver observer) throws ReflectiveOperationException {
+		var field = OpenTelemetryLifecycleObserver.class.getDeclaredField("completedFiniteStreamRequests");
+		field.setAccessible(true);
+		return (Set<?>) field.get(observer);
+	}
+
 	@Test
 	public void finiteHttpSpanEndsAtFinishCallbackRatherThanAddingPreObserverDuration() {
 		TestHarness harness = TestHarness.create();

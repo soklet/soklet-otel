@@ -72,7 +72,7 @@ import static java.util.Objects.requireNonNull;
  * If an oversized request is rejected before its complete encoded payload size is known, the
  * semantic-convention body-size sample is omitted instead of recording an inaccurate zero.
  * For finite HTTP responses, the semantic-convention strategy uses the encoded payload length supplied by
- * Soklet 4.1 at transport handoff, including dynamic compression. Without encoded-length feedback,
+ * the transport at handoff, including dynamic compression. Without encoded-length feedback,
  * it records zero for HEAD and the finalized {@link MarshaledResponse} length for other methods.
  * The {@link MetricNamingStrategy#SOKLET} strategy uses the finalized marshaled length for all methods.
  * For admitted streaming HTTP responses, active requests remain counted through transport termination.
@@ -84,10 +84,8 @@ import static java.util.Objects.requireNonNull;
  * cause's class name when present, otherwise the lower-snake termination reason. Routine client
  * cancellation, disconnect, and server shutdown do not add an error type.
  * The {@code soklet.server.type} attribute uses the same explicit {@code http}, {@code sse}, and
- * {@code mcp} vocabulary as spans. In 2.0.0, HTTP metric values change from {@code standard_http}
- * to {@code http}, including connection, acceptance, read-failure, and transport-failure metrics
- * under either naming strategy. Request metrics that omit this attribute under {@code SEMCONV}
- * continue to omit it; instrument names and {@code url.scheme} are unchanged by this value mapping.
+ * {@code mcp} vocabulary as spans. Connection, acceptance, read-failure and transport-failure
+ * counters include this attribute under both naming strategies.
  * The {@code soklet.server.request.throwables} counter uses unit {@code {throwable}} and increments
  * by the number of observed throwables, not the number of failed requests. It has the same
  * strategy-dependent attributes as request duration, including the first relevant throwable's class as
@@ -867,8 +865,7 @@ public final class OpenTelemetryMetricsCollector implements MetricsCollector {
 	}
 
 	/**
-	 * Receives the finite payload length from Soklet 4.1 and newer transports.
-	 * The six-argument request completion method remains available to Soklet 4.0.
+	 * Records the encoded payload length supplied by the HTTP transport for a finite response.
 	 *
 	 * @since 2.1.0
 	 */
